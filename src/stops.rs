@@ -49,17 +49,25 @@ impl Stop {
                 let angle = self
                     .get_optional_parameter_typed::<f64>("angle")?
                     .unwrap_or(0.0);
-                // TODO(#15): handle multi-line text
-                let text_el = Text::new(text)
-                    .set("x", self.point.0)
-                    .set("y", self.point.1)
-                    .set("text-anchor", anchor.horizontal_anchor())
-                    .set("dominant-baseline", anchor.vertical_anchor())
-                    .set(
-                        "transform",
-                        format!("rotate({} {} {})", angle, self.point.0, self.point.1),
-                    );
-                group.append(text_el);
+                let (baseline, anchor_fraction) = anchor.vertical_anchor();
+                let breaks = text.matches('\n').count();
+                let anchor_line = breaks as f64 * anchor_fraction;
+                let transform = format!("rotate({} {} {})", angle, self.point.0, self.point.1);
+
+                // Position each line relative to the same anchor, including any blank lines.
+                for (i, line) in text.split('\n').enumerate() {
+                    let mut text_el = Text::new(line.strip_suffix('\r').unwrap_or(line))
+                        .set("x", self.point.0)
+                        .set("y", self.point.1)
+                        .set("text-anchor", anchor.horizontal_anchor())
+                        .set("dominant-baseline", baseline)
+                        .set("transform", transform.as_str());
+                    if breaks > 0 {
+                        let dy = (i as f64 - anchor_line) * 1.2;
+                        text_el.assign("dy", format!("{dy:.1}em"));
+                    }
+                    group.append(text_el);
+                }
             }
             // TODO(#16): more marker types?
             // TODO(#17): user-defined marker types?
@@ -166,11 +174,12 @@ impl Anchor {
         }
     }
 
-    pub fn vertical_anchor(self) -> &'static str {
+    /// The SVG baseline and its position between the first and last lines.
+    pub fn vertical_anchor(self) -> (&'static str, f64) {
         match self {
-            Self::BottomLeft | Self::Bottom | Self::BottomRight => "alphabetic",
-            Self::Left | Self::Center | Self::Right => "central",
-            Self::TopLeft | Self::Top | Self::TopRight => "hanging",
+            Self::BottomLeft | Self::Bottom | Self::BottomRight => ("alphabetic", 1.0),
+            Self::Left | Self::Center | Self::Right => ("central", 0.5),
+            Self::TopLeft | Self::Top | Self::TopRight => ("hanging", 0.0),
         }
     }
 }
@@ -190,4 +199,62 @@ impl TryFrom<&'_ Value> for Anchor {
 pub struct UnknownAnchor<'a> {
     actual: &'a str,
     expected: &'static [&'static str],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_case::test_case;
+
+    fn label(text: &str, anchor: &str) -> Group {
+        Stop {
+            point: Point(10.0, 20.0),
+            styles: vec![],
+            marker_type: "text".into(),
+            marker_parameters: HashMap::from([
+                ("text".into(), Value::String(text.to_owned().into())),
+                ("anchor".into(), Value::String(anchor.to_owned().into())),
+                ("angle".into(), Value::Number(30.0)),
+            ]),
+            input_line: 1,
+        }
+        .to_svg()
+        .unwrap()
+    }
+
+    #[test_case("top-left", "start", "hanging", ["0.0em", "1.2em"])]
+    #[test_case("center", "middle", "central", ["-0.6em", "0.6em"])]
+    #[test_case("bottom-right", "end", "alphabetic", ["-1.2em", "0.0em"])]
+    fn multiline_label(anchor: &str, align: &str, baseline: &str, offsets: [&str; 2]) {
+        let group = label("Grand Central\r\nEast", anchor);
+        assert_eq!(
+            group.to_string(),
+            label("Grand Central\nEast", anchor).to_string()
+        );
+        let lines = group.get_children();
+        assert_eq!(lines.len(), 2);
+        for (i, line) in lines.iter().enumerate() {
+            let svg = line.to_string();
+            assert!(svg.contains(["Grand Central", "East"][i]));
+            assert!(svg.contains(&format!(r#"text-anchor="{align}""#)));
+            assert!(svg.contains(&format!(r#"dominant-baseline="{baseline}""#)));
+            assert!(svg.contains(&format!(r#"dy="{}""#, offsets[i])));
+            assert!(svg.contains(r#"transform="rotate(30 10 20)""#));
+        }
+    }
+
+    #[test]
+    fn blank_line_takes_up_space() {
+        let group = label("North\n\nSouth", "top");
+        let last = group.get_children().last().unwrap().to_string();
+        assert!(last.contains("South"));
+        assert!(last.contains(r#"dy="2.4em""#));
+    }
+
+    #[test]
+    fn single_line_keeps_its_original_position() {
+        let svg = label("A & B", "center").to_string();
+        assert!(svg.contains("A &amp; B"));
+        assert!(!svg.contains("dy="));
+    }
 }
